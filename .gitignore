@@ -1,0 +1,29 @@
+# Private/raw financial data -- never versioned
+raw_csvs/
+pdf_statements/
+private/
+output/
+logs/
+
+# Secrets
+.env
+
+# Python
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Windows service host -- rebuilt by scripts/install_services.ps1
+scripts/FinanceAnalyzerService.exe
+scripts/service_debug.log
+
+# Editor/OS cruft
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

@@ -1,0 +1,16 @@
+pandas==3.0.5
+pdfplumber==0.11.10
+pymongo==4.17.0
+
+# dev / test only
+pytest==9.1.1
+
+# optional: AI-assisted categorization (categorize_ai.py) -- not required
+# for the core deterministic pipeline (process_finances.py)
+google-genai
+python-dotenv
+
+# optional: backend API (backend/)
+fastapi
+uvicorn[standard]
+python-multipart
