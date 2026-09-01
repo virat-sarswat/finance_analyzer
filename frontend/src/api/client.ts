@@ -56,7 +56,7 @@ export interface FinancialHealthScore {
 export interface FinancialSummary {
   metadata: Record<string, unknown>;
   breakdown_by_institution: Record<string, { account_type: string; total_transactions: number; total_inflow: number; total_outflow: number; spending_by_category: Record<string, number> }>;
-  starting_balances: Record<string, { starting_balance?: number; as_of_date?: string; estimated_current_balance?: number; actual_current_balance?: number; actual_current_balance_as_of?: string }>;
+  starting_balances: Record<string, { starting_balance?: number; as_of_date?: string; estimated_current_balance?: number; actual_current_balance?: number; actual_current_balance_as_of?: string; latest_statement_date?: string; latest_statement_source_file?: string }>;
   investment_balances: Record<string, { value: number; as_of_date: string; starting_value?: number; starting_as_of_date?: string }>;
   investment_balance_by_month: Record<string, Record<string, number>>;
   collective_balance_by_month: Record<string, number>;

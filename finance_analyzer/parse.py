@@ -12,7 +12,7 @@ from datetime import datetime
 import pandas as pd
 import pdfplumber
 
-from .config import _ACCOUNT_DISCRIMINATOR_RE, _CATEGORY_RE, _CC_REFUND_RE, _CLOSING_BALANCE_RE, _FORCE_TRANSFER_RE, _INCOME_RE, _INTEREST_CHARGE_RE, _INVESTMENT_OPENING_VALUE_RE, _INVESTMENT_PERIOD_RE, _INVESTMENT_VALUE_RE, _INVESTMENT_VALUE_SPECIFIC_RE, _MERCHANT_CANONICALIZATION_RE, _OPENING_BALANCE_RE, _SUMMARY_RE, _TRANSFER_RE, BALANCE_ALIASES, DATE_ALIASES, DESC_ALIASES, MONTH_MAP
+from .config import _ACCOUNT_DISCRIMINATOR_RE, _CATEGORY_RE, _CC_REFUND_RE, _CLOSING_BALANCE_RE, _FORCE_TRANSFER_RE, _INCOME_RE, _INTEREST_CHARGE_RE, _INVESTMENT_OPENING_VALUE_RE, _INVESTMENT_PERIOD_RE, _INVESTMENT_VALUE_RE, _INVESTMENT_VALUE_SPECIFIC_RE, _MERCHANT_CANONICALIZATION_RE, _OPENING_BALANCE_RE, _STATEMENT_PERIOD_RE, _SUMMARY_RE, _TRANSFER_RE, BALANCE_ALIASES, DATE_ALIASES, DESC_ALIASES, MONTH_MAP
 from .identify import get_bank_family, get_filename_discriminator_override, identify_account
 
 logger = logging.getLogger(__name__)
@@ -158,6 +158,29 @@ def extract_investment_period(text: str):
         return start, end
     except ValueError:
         return None, None
+
+def extract_statement_period_end(text: str):
+    """Pulls a checking/savings/credit-card statement's own printed
+    period-end or closing date (e.g. "Statement Period 07/01/2026 -
+    07/31/2026", "Closing Date: 07/31/2026") -- the bank-statement analog
+    of extract_investment_period's period_end, giving the account-balances
+    table a real "which statement was this" date that doesn't depend on
+    that statement having any transactions near its own closing date (see
+    _STATEMENT_PERIOD_RE in config.py). Tries each pattern in turn, most
+    specific label first; returns None (graceful miss, same convention as
+    every other extract_* function here) if nothing matches, in which case
+    the caller falls back to the file's mtime same as investment statements
+    without a printed period."""
+    text = str(text)
+    for pattern, fmt in _STATEMENT_PERIOD_RE:
+        m = pattern.search(text)
+        if not m:
+            continue
+        try:
+            return datetime.strptime(m.group(1), fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
 
 def extract_account_discriminator(text: str):
     """Pulls the last 4 digits of an account/routing number off statement
@@ -336,6 +359,12 @@ def parse_csv_file(filepath: str, opening_balances: list = None, closing_balance
     discriminator = get_filename_discriminator_override(filename, discriminator_overrides) or extract_account_discriminator(sample_text)
     normalized['Discriminator'] = discriminator
 
+    # This file's own printed statement period-end/closing date, if any
+    # (see extract_statement_period_end) -- most CSV exports never print
+    # one at all (graceful miss -> None), but some banks' CSVs do carry a
+    # header/disclosure line with it.
+    statement_date = extract_statement_period_end(sample_text)
+
     if opening_balances is not None:
         for desc in raw_desc:
             bal = extract_opening_balance(desc)
@@ -359,6 +388,7 @@ def parse_csv_file(filepath: str, opening_balances: list = None, closing_balance
             closing_balances.append({
                 "institution": inst_name, "account_type": acct_type,
                 "balance": last_closing, "source_file": filename, "discriminator": discriminator,
+                "statement_date": statement_date,
             })
 
     if ('debit' in cols or 'withdrawals' in cols) and ('credit' in cols or 'deposits' in cols):
@@ -426,7 +456,7 @@ def parse_csv_file(filepath: str, opening_balances: list = None, closing_balance
                 closing_balances.append({
                     "institution": inst_name, "account_type": acct_type,
                     "balance": round(float(bal_series.loc[last_idx]), 2), "source_file": filename,
-                    "discriminator": discriminator,
+                    "discriminator": discriminator, "statement_date": statement_date,
                 })
 
     logger.info(f"[PARSED] {filename} -> {inst_name} ({len(valid)} transactions)")
@@ -639,8 +669,26 @@ def parse_pdf_file(filepath: str, opening_balances: list = None, closing_balance
                 for inst, bal in file_opening.items():
                     opening_balances.append({"institution": inst, "account_type": file_opening_type.get(inst), "balance": bal, "source_file": filename, "discriminator": file_discriminator.get(inst)})
             if closing_balances is not None:
+                # Whole-document period-end/closing date, if printed (see
+                # extract_statement_period_end) -- searched across all
+                # pages same as the year token above, since which page
+                # carries it varies by bank. Shared across every
+                # institution found in this file: a combined statement's
+                # linked accounts (e.g. BofA checking + savings) are
+                # always reported for the same single period.
+                statement_date = extract_statement_period_end(all_text)
+                if statement_date is None and file_closing:
+                    logger.warning(
+                        f"[STATEMENT PERIOD MISSING] {filename}: no statement-period/closing-date "
+                        f"pattern matched despite a closing balance being found -- latest_statement_date "
+                        f"falls back to unknown for this file."
+                    )
                 for inst, bal in file_closing.items():
-                    closing_balances.append({"institution": inst, "account_type": file_closing_type.get(inst), "balance": bal, "source_file": filename, "discriminator": file_discriminator.get(inst)})
+                    closing_balances.append({
+                        "institution": inst, "account_type": file_closing_type.get(inst), "balance": bal,
+                        "source_file": filename, "discriminator": file_discriminator.get(inst),
+                        "statement_date": statement_date,
+                    })
             if investment_values is not None and file_investment_value:
                 # No transaction rows are ever kept for this account type
                 # (see the filter below), so there's no per-file

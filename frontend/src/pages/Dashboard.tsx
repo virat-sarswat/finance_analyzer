@@ -386,6 +386,7 @@ export default function Dashboard() {
               <th>Institution</th>
               <th>Starting Balance</th>
               <th>Current Balance</th>
+              <th>Latest Statement Processed</th>
             </tr>
           </thead>
           <tbody>
@@ -404,6 +405,7 @@ export default function Dashboard() {
                 <td>
                   {money(v.value)} <span className="empty">(as of {v.as_of_date}, investment snapshot)</span>
                 </td>
+                <td>{v.as_of_date}</td>
               </tr>
             ))}
             {balances.map(([inst, b]) => (
@@ -429,6 +431,13 @@ export default function Dashboard() {
                     </>
                   ) : (
                     "-"
+                  )}
+                </td>
+                <td>
+                  {b.latest_statement_date ? (
+                    b.latest_statement_date
+                  ) : (
+                    <span className="empty">unknown</span>
                   )}
                 </td>
               </tr>

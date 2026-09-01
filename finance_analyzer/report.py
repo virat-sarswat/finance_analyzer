@@ -307,7 +307,8 @@ def generate_html_report(summary: dict) -> str:
         if best_current is not None:
             total_current_cash += best_current
             have_total = True
-        balance_rows.append([_esc(inst), starting_cell, current_cell])
+        latest_statement_cell = _esc(b["latest_statement_date"]) if "latest_statement_date" in b else "<span class='empty'>unknown</span>"
+        balance_rows.append([_esc(inst), starting_cell, current_cell, latest_statement_cell])
     total_current_cash = total_current_cash if have_total else None
 
     checking_savings_institutions = {
@@ -385,7 +386,7 @@ def generate_html_report(summary: dict) -> str:
 
   <h2>Account Balances <span class="empty">(from Beginning/Ending Balance lines on each statement)</span></h2>
   <div class="panel">
-    {_html_table(["Institution", "Starting Balance", "Current Balance"], balance_rows)}
+    {_html_table(["Institution", "Starting Balance", "Current Balance", "Latest Statement Processed"], balance_rows)}
     {f"<p class='empty' style='margin-top:0.75rem'>Total cash position across accounts with a known balance: <strong>{_money(total_current_cash)}</strong> <span class='empty'>(actual where the latest statement's own Ending Balance was found; estimated -- starting balance plus every transaction since -- otherwise)</span></p>" if total_current_cash is not None else ""}
     {f"<p class='empty' style='margin-top:0.5rem'>No balance data found for: {_esc(', '.join(missing_balance_institutions))} -- their Net Surplus above still reflects real income/spend, it just isn't anchored to an actual account balance.</p>" if missing_balance_institutions else ""}
   </div>

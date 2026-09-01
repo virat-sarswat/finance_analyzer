@@ -42,7 +42,7 @@ MANUAL_ASSETS_COLLECTION = "manual_assets"
 # re-parsed on the next run instead of silently keeping stale results
 # forever. There's no way to auto-detect "this edit changes output" --
 # bumping is a manual convention for whoever edits those files.
-PARSER_VERSION = 5
+PARSER_VERSION = 10
 
 # alias_map lives here: it is the ONLY place the mapping from a redacted
 # alias back to the real account/person is kept. This directory must never
@@ -477,6 +477,65 @@ _INVESTMENT_PERIOD_RE = re.compile(
     r"investment report\s+([A-Za-z]+ \d{1,2}, \d{4})\s*-\s*([A-Za-z]+ \d{1,2}, \d{4})",
     re.IGNORECASE,
 )
+
+# A checking/savings/credit-card statement's own printed period-end or
+# closing date -- the bank-statement analog of _INVESTMENT_PERIOD_RE,
+# needed because compute_starting_balances' "actual_current_balance_as_of"
+# is only ever the latest KEPT TRANSACTION's date, which silently
+# understates how recent an account's data actually is whenever the
+# latest uploaded statement covers a quiet period (few/no transactions
+# near its own closing date). Each entry is (regex, date_format); tried in
+# order, first match wins, most-specific label first so a generic
+# "Statement Date" line on a page that also has a real "Statement Period"
+# elsewhere never gets to shadow it (see extract_statement_period_end in
+# parse.py for how the ordering is actually enforced across pages).
+# "to"/"-"/"through"/"thru" all appear across real statements for the
+# range separator; only the END date is captured, since only that anchors
+# "how current is this statement" the way period_end does for investments.
+# The separator alternation includes en dash (–) and em dash (—)
+# alongside a plain hyphen -- confirmed necessary: a TD Bank statement's
+# "Statement Period: Jun 26 2026-Jul 25 2026" line matched fine as a typed
+# string but silently missed against the real PDF-extracted text, because
+# pdfplumber renders that statement's range dash as an en dash, not the
+# plain "-" a human retyping the line by hand naturally reaches for. `\s*`
+# around it (not stricter) is what lets it match a plain hyphen with zero
+# surrounding spaces too, same pattern as everywhere else here.
+#
+# The TD Bank pattern below additionally has to survive pdfplumber
+# collapsing ALL internal whitespace on this statement's summary line --
+# the real extracted text reads "StatementPeriod: Jun262026-Jul252026",
+# not "Statement Period: Jun 26 2026-Jul 25 2026" as a human retyping it
+# by hand naturally writes it (confirmed via a one-off diagnostic script
+# the user ran and pasted the output of -- never read by AI directly, see
+# CLAUDE.md). `[A-Za-z]{3}\d{1,2}\d{4}` (no `\s` between the month/day/
+# year tokens at all) matches that concatenated form; strptime's "%b%d%Y"
+# still parses it correctly because %Y always consumes exactly the last 4
+# digits, leaving %d whatever's left (1 or 2 digits) -- see
+# extract_statement_period_end for where this format string is used.
+# If your statement prints this differently, tell me the exact phrase and
+# a pattern gets added here -- same process as BALANCE_ALIASES.
+_DASH = r"[-–—]"
+_STATEMENT_PERIOD_RE = [
+    (re.compile(p, re.IGNORECASE), fmt) for p, fmt in [
+        # Confirmed real phrasings (user-provided, one line each -- never
+        # read from a raw statement file directly, see CLAUDE.md):
+        #   BofA checking: "for July 21, 2026 to August 18, 2026"
+        #   Chase checking: "June 26, 2026 through July 24, 2026"
+        #   TD Bank checking (as pdfplumber actually extracts it, spaces
+        #   collapsed): "StatementPeriod: Jun262026-Jul252026"
+        (r"for\s+[A-Za-z]+ \d{1,2}, \d{4}\s*to\s*([A-Za-z]+ \d{1,2}, \d{4})", "%B %d, %Y"),
+        (r"[A-Za-z]+ \d{1,2}, \d{4}\s*through\s*([A-Za-z]+ \d{1,2}, \d{4})", "%B %d, %Y"),
+        (rf"statement\s*period[:\s]*[A-Za-z]{{3}}\d{{1,2}}\d{{4}}\s*{_DASH}\s*([A-Za-z]{{3}}\d{{1,2}}\d{{4}})", "%b%d%Y"),
+        (rf"statement\s*period[:\s]+[A-Za-z]{{3}}\s+\d{{1,2}}\s+\d{{4}}\s*{_DASH}\s*([A-Za-z]{{3}}\s+\d{{1,2}}\s+\d{{4}})", "%b %d %Y"),
+        (rf"statement\s*period[:\s]+\d{{1,2}}/\d{{1,2}}/\d{{2,4}}\s*(?:to|{_DASH}|through|thru)\s*(\d{{1,2}}/\d{{1,2}}/\d{{2,4}})", "%m/%d/%Y"),
+        (rf"billing\s*period[:\s]+\d{{1,2}}/\d{{1,2}}/\d{{2,4}}\s*(?:to|{_DASH}|through|thru)\s*(\d{{1,2}}/\d{{1,2}}/\d{{2,4}})", "%m/%d/%Y"),
+        (rf"for\s+the\s+period.{{0,20}}?\d{{1,2}}/\d{{1,2}}/\d{{2,4}}\s*(?:to|{_DASH}|through|thru)\s*(\d{{1,2}}/\d{{1,2}}/\d{{2,4}})", "%m/%d/%Y"),
+        (rf"statement\s*period[:\s]+[A-Za-z]+ \d{{1,2}}, \d{{4}}\s*(?:to|{_DASH}|through|thru)\s*([A-Za-z]+ \d{{1,2}}, \d{{4}})", "%B %d, %Y"),
+        (r"statement\s*closing\s*date[:\s]+(\d{1,2}/\d{1,2}/\d{2,4})", "%m/%d/%Y"),
+        (r"closing\s*date[:\s]+(\d{1,2}/\d{1,2}/\d{2,4})", "%m/%d/%Y"),
+        (r"statement\s*date[:\s]+(\d{1,2}/\d{1,2}/\d{2,4})", "%m/%d/%Y"),
+    ]
+]
 
 # Pulls the LAST 4 digits of an account/routing number off a statement --
 # used only to tell two accounts of the same institution+type apart (see

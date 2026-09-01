@@ -483,6 +483,38 @@ def run_pipeline(
         + _statement_observations_from(closing_balance_observations, trust_mtime)
     )
 
+    # For the balances table: which statement (by the statement's OWN
+    # printed period-end/closing date) was most recently processed per
+    # account -- distinct from starting_balances' actual_current_balance_
+    # as_of, which is only ever the latest KEPT TRANSACTION's date and so
+    # silently lags whenever the newest uploaded statement covers a quiet
+    # period near its own closing date. Built from closing_balance_
+    # observations only (an ending-balance line is unique per statement;
+    # folding in opening_balance_observations too would double-count the
+    # same file under a different balance). Prefers each statement's own
+    # parsed date (extract_statement_period_end in parse.py) over the
+    # source file's mtime -- mtime is only used as a last-resort
+    # tiebreaker, and only when it's trustworthy (see
+    # mtimes_look_bulk_copied above), since a bulk copy/restore's mtime
+    # reflects "when the file was copied", not the period it covers.
+    latest_statement_by_account = {}
+    for obs in closing_balance_observations:
+        if obs.get('account_type') is None:
+            continue
+        alias = get_account_alias(obs['institution'], obs['account_type'], alias_map, obs.get('discriminator'))
+        stmt_date = obs.get('statement_date')
+        if stmt_date is None and trust_mtime:
+            src_path = _source_path(obs)
+            try:
+                stmt_date = datetime.fromtimestamp(os.path.getmtime(src_path)).date().isoformat() if src_path else None
+            except OSError:
+                stmt_date = None
+        if stmt_date is None:
+            continue
+        existing = latest_statement_by_account.get(alias)
+        if existing is None or stmt_date > existing['date']:
+            latest_statement_by_account[alias] = {"date": stmt_date, "source_file": obs['source_file']}
+
     # Investment accounts never appear in master/filtered at all -- their
     # rows are dropped during parsing itself (see parse.py, investment
     # statements never yield transaction rows) -- so they need their own
@@ -496,6 +528,11 @@ def run_pipeline(
         obs['account_alias'] = get_account_alias(obs['institution'], 'investment', alias_map, obs.get('discriminator'))
 
     starting_balances = compute_starting_balances(dedup_master, opening_balance_observations, closing_balance_observations)
+    for alias, entry in starting_balances.items():
+        latest_stmt = latest_statement_by_account.get(alias)
+        if latest_stmt is not None:
+            entry["latest_statement_date"] = latest_stmt["date"]
+            entry["latest_statement_source_file"] = latest_stmt["source_file"]
 
     # Collective checking/savings balance at the end of each calendar month
     # across the WHOLE dataset, for charting a running total next to
