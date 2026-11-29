@@ -93,8 +93,8 @@ INCOME_KEYWORDS = [
     # legitimate self-payment as a transfer, inflating that card's
     # "inflow" total. Anchored to the specific incoming-money phrasings
     # that should actually count as income.
-    r"deposit", r"zelle.*received", r"payment from", r"funds received", r"wire received",
-    r"deposit received", r"quickpay.*received", r"cashout", r"refund"
+    r"deposit", r"payment from", r"funds received", r"wire received",
+    r"deposit received", r"cashout", r"refund"
 ]
 
 CREDIT_CARD_REFUND_KEYWORDS = [
@@ -103,16 +103,16 @@ CREDIT_CARD_REFUND_KEYWORDS = [
 
 TRANSFER_KEYWORDS = [
     r"payment - thank you", r"payment thank you", r"autopay", r"online payment", r"credit card pmt",
-    r"bkofamerica credit card", r"bank of america credit card", r"american express.*ach",
+    r"bkofamerica credit card", r"bank of america(?:\s*-\s*)? credit card", r"american express.*ach",
     r"american express.*pmt", r"amex.*epayment", r"amz_storecrd_pmt",
     r"bkofamerica credit", r"fidelity transfer", r"transfer to", r"transfer from",
-    r"online banking transfer", r"epay", r"mobile payment", r"automatic payment",
+    r"online banking transfer", r"online/mobile recurring", r"epay", r"mobile payment", r"automatic payment",
     # zelle/quickpay phrasing varies ("Zelle Payment", "Zelle Scheduled Payment",
     # "Quickpay With Zelle Payment") -- .* bridges inserted words like "Scheduled"
     # that a literal adjacent phrase would miss.
     r"quickpay.*zelle", r"zelle.*payment", r"zelle.*transfer",
     r"moneyline ppd", r"xoom\.com", r"xoom debit", r"online transfer to",
-    r"tdbank ck webxfr", r"non-chase atm", r"atm fee", r"atm withdrawal", r"cash withdrawal",
+    r"tdbank ck webxfr", r"non-chase atm", r"atm fee", r"atm withdrawal", r"atm.*withdrw", r"bc\s+\d{2}/\d{2}\s+withdrw", r"cash withdrawal",
     r"fidelity p fprs", r"achdebit,fidbkgsvc", r"wire transfer", r"counter check",
     r"tdbankbillpay", r"billpaycheck", r"discover.*e-?payment", r"discover.*card.*payment",
     r"online xfr",
@@ -135,6 +135,13 @@ TRANSFER_KEYWORDS = [
 # income every month.
 FORCE_TRANSFER_KEYWORDS = [
     r"smart choice act",
+    r"zelle",
+    r"quickpay",
+    r"fid\s*bkg\s*svc",
+    r"fidbkgsvc",
+    r"fidelity\s+p\b",
+    r"fidelity\b.*(?:fprs|des:fidelity)",
+    r"\brobinhood\b",
 ]
 
 # A statement-printed "Interest Charged On ..." line -- the bank's own,
@@ -184,16 +191,37 @@ def load_extra_category_keywords(private_dir: str) -> dict:
                 line = line.split("#", 1)[0].strip()
                 if not line or "|" not in line:
                     continue
-                category, pattern = (part.strip() for part in line.split("|", 1))
-                if category and pattern:
-                    extra.setdefault(category, []).append(pattern)
+                parts = [part.strip() for part in line.split("|")]
+                if len(parts) == 2:
+                    category, pattern = parts
+                    if category and pattern:
+                        extra.setdefault(category, []).append(pattern)
     return extra
+
+
+def load_extra_amount_category_rules(private_dir: str) -> list[tuple[str, re.Pattern, float]]:
+    """Reads 3-field lines `Category Name | regex | amount` from
+    CATEGORY_KEYWORDS_FILENAME so ambiguous P2P memos (e.g. Venmo) can be
+    matched by both memo pattern and exact transaction amount."""
+    path = os.path.join(private_dir, CATEGORY_KEYWORDS_FILENAME)
+    rules: list[tuple[str, re.Pattern, float]] = []
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                parts = [part.strip() for part in line.split("|")]
+                if len(parts) == 3 and parts[0] and parts[1] and parts[2]:
+                    try:
+                        rules.append((parts[0], re.compile(parts[1], re.IGNORECASE), float(parts[2])))
+                    except (re.error, ValueError):
+                        continue
+    return rules
 
 CATEGORY_RULES = {
     "Housing & Utilities": [
         r"mortgage", r"pseg", r"public service",
         r"\bwater\b", r"utility", r"wf home mtg", r"amerihome", r"access property", r"executive property",
-        r"elizabethtown", r"optimum", r"t-?mobile", r"verizon", r"at&t", r"comcast", r"spectrum", r"xfinity",
+        r"elizabethtown", r"optimum", r"t-?mobile", r"speedtalk", r"verizon", r"at&t", r"comcast", r"spectrum", r"xfinity",
     ],
     "Investments & Savings": [r"fidelity", r"vanguard", r"schwab", r"robinhood", r"fid bkg svc", r"wire out.*fidelity"],
     "Tax Payments": [r"new jersey tgi", r"irs usataxpymt", r"njweb40", r"state tax", r"estimated tax"],
@@ -212,12 +240,16 @@ CATEGORY_RULES = {
     # same way this dict already does everywhere else.
     "Childcare & Education": [r"daycare", r"\bschool\b", r"pre-?school", r"kumon"],
     "Auto & Loans": [r"wells fargo auto", r"ally paymt", r"auto loan"],
-    "Home Improvement & Retail": [r"lowe'?s", r"home depot", r"ikea", r"menards"],
-    "Dining & Entertainment": [r"starbucks", r"doordash", r"uber eats", r"restaurant", r"cafe", r"netflix", r"spotify", r"cinema", r"amc"],
-    "Transportation": [r"shell", r"exxon", r"bp\b", r"toll", r"ezpass", r"uber\b", r"lyft"],
+    "Home Improvement & Retail": [r"lowe'?s", r"home depot", r"wayfair", r"\bwf\b.*866-263", r"ikea", r"menards"],
+    "Dining & Entertainment": [
+        r"starbucks", r"doordash", r"uber eats", r"restaurant", r"cafe", r"netflix", r"spotify", r"cinema", r"amc",
+        r"\btst\*", r"dosa", r"biryani", r"sushi", r"pizza", r"grill", r"bakery", r"coffee", r"tavern",
+        r"cantina", r"chipotle", r"tim hortons", r"subway", r"auntie anne", r"fast food",
+    ],
+    "Transportation": [r"shell", r"exxon", r"bp\b", r"costco gas", r"supercharger", r"toll", r"ezpass", r"uber\b", r"lyft"],
     "Shopping & Discretionary": [r"amazon", r"apple", r"best buy", r"ebay", r"clothing", r"nike", r"nordstrom"],
     "Travel": [r"united airlines", r"delta air", r"southwest air", r"jetblue", r"spirit air", r"amextravel", r"expedia", r"airbnb", r"marriott", r"hilton", r"\bhotel\b"],
-    "Health & Fitness": [r"l\s*a\s*fitness", r"planet fitness", r"\bgym\b", r"\bfitness\b", r"\bcvs\b", r"walgreens", r"pharmacy", r"\bdental\b", r"\bmedical\b"],
+    "Health & Fitness": [r"l\s*a\s*fitness", r"planet fitness", r"\bgym\b", r"\bfitness\b", r"\bcvs\b", r"walgreens", r"pharmacy", r"\bdental\b", r"\bmedical\b", r"jfk\s*ebill", r"jfkm"],
 }
 
 # Categories excluded from the financial_health_score's savings-rate and
@@ -247,7 +279,7 @@ STALE_ACCOUNT_THRESHOLD_DAYS = {
     "checking": 45,
     "savings": 45,
     "credit_card": 45,
-    "investment": 100,
+    "investment": 45,
 }
 
 # Known payees whose raw description text differs enough across bank/

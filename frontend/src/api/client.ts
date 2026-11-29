@@ -95,16 +95,40 @@ export interface PeriodBalances {
   daily_balances: Record<string, Record<string, number | null>>;
 }
 
+export interface InvestmentWindowAccount {
+  start_value: number | null;
+  start_as_of: string | null;
+  end_value: number | null;
+  end_as_of: string | null;
+  net_change: number | null;
+}
+
+export interface SpendingHabits {
+  total_spend: number;
+  category_totals: Record<string, number>;
+  top_merchants: Record<string, number>;
+  monthly_spend: Record<string, number>;
+  recurring_charges: { merchant: string; months_seen: number; average_amount: number; total_amount: number }[];
+}
+
 export interface BalanceReportResponse {
   period: PeriodBalances;
   credit_period: PeriodBalances;
-  credit_habits: {
-    total_spend: number;
-    category_totals: Record<string, number>;
-    top_merchants: Record<string, number>;
-    monthly_spend: Record<string, number>;
-    recurring_charges: { merchant: string; months_seen: number; average_amount: number; total_amount: number }[];
+  credit_habits: SpendingHabits;
+  all_habits?: SpendingHabits;
+  investments?: {
+    accounts: Record<string, InvestmentWindowAccount>;
+    total_start: number | null;
+    total_end: number | null;
+    net_change: number | null;
   };
+  moved_to_investments?: number;
+  investment_transfers?: {
+    date: string;
+    institution: string;
+    merchant: string;
+    amount: number;
+  }[];
 }
 
 export interface TransactionRow {

@@ -699,17 +699,34 @@ def compute_period_balances(cash: pd.DataFrame, opening_balance_observations: li
         if invert_sign:
             daily_net = -daily_net
 
+        events_by_date = {}
+        for a_d, a_bal, a_is_closing in inst_anchors:
+            if a_d > anchor_date:
+                events_by_date.setdefault(a_d, []).append(('closing' if a_is_closing else 'opening', a_bal))
+
         cursor = anchor_date + pd.Timedelta(days=1) if is_closing else anchor_date
         running = anchor_balance
         d = cursor
         while d < start_date:
+            for typ, bal in events_by_date.get(d, []):
+                if typ == 'opening':
+                    running = bal
             running += daily_net.get(d, 0.0)
+            for typ, bal in events_by_date.get(d, []):
+                if typ == 'closing':
+                    running = bal
             d += pd.Timedelta(days=1)
         period_opening_balance[inst] = round(running, 2)
 
         series = {}
         for d in window_dates:
+            for typ, bal in events_by_date.get(d, []):
+                if typ == 'opening':
+                    running = bal
             running += daily_net.get(d, 0.0)
+            for typ, bal in events_by_date.get(d, []):
+                if typ == 'closing':
+                    running = bal
             series[d.date().isoformat()] = round(running, 2)
         daily_balances[inst] = series
 

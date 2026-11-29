@@ -1,6 +1,6 @@
 import { useSearchParams } from "react-router-dom";
 import { useQuery, keepPreviousData } from "@tanstack/react-query";
-import { getTransactions } from "../api/client";
+import { getSummaryAi, getTransactions } from "../api/client";
 import { money } from "../utils";
 
 const PAGE_SIZE = 50;
@@ -12,7 +12,14 @@ export default function Transactions() {
   const category = params.get("category") || "";
   const start = params.get("start") || "";
   const end = params.get("end") || "";
-  const source = params.get("source") === "ai" ? "ai" : "deterministic";
+  const { data: aiData } = useQuery({ queryKey: ["summary-ai"], queryFn: getSummaryAi, retry: false });
+  const explicitSource = params.get("source");
+  const source: "ai" | "deterministic" =
+    explicitSource === "ai" || explicitSource === "deterministic"
+      ? explicitSource
+      : aiData
+        ? "ai"
+        : "deterministic";
 
   function updateParam(key: string, value: string) {
     const next = new URLSearchParams(params);
@@ -45,14 +52,21 @@ export default function Transactions() {
       <h1>Transactions</h1>
       <p className="empty">
         Reads output/redacted_ledger{source === "ai" ? "_ai" : ""}.csv -- names/account numbers already stripped before this ever reaches the browser.
-        {source === "ai" && (
+        {source === "ai" ? (
           <>
             {" "}
-            <a href="#" onClick={(e) => { e.preventDefault(); updateParam("source", ""); }}>
+            <a href="#" onClick={(e) => { e.preventDefault(); updateParam("source", "deterministic"); }}>
               Switch to deterministic categories
             </a>
           </>
-        )}
+        ) : aiData ? (
+          <>
+            {" "}
+            <a href="#" onClick={(e) => { e.preventDefault(); updateParam("source", "ai"); }}>
+              Switch to AI categories
+            </a>
+          </>
+        ) : null}
       </p>
 
       <div className="panel" style={{ display: "flex", gap: "1rem", flexWrap: "wrap", alignItems: "flex-end" }}>

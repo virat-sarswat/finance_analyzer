@@ -12,14 +12,24 @@ Run with: uvicorn backend.main:app --reload
 """
 
 import os
+from contextlib import asynccontextmanager
+from datetime import date
 
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from finance_analyzer import db
-from finance_analyzer.ai_categorize import run_categorization
+from finance_analyzer.ai_categorize import load_category_cache, run_categorization
 from finance_analyzer.cli import compute_period_report_data, run_pipeline
-from finance_analyzer.config import DEFAULT_OUTPUT_DIR, DEFAULT_PDF_DIR, DEFAULT_PRIVATE_DIR, DEFAULT_RAW_CSV_DIR, compile_extra_category_patterns, load_extra_transfer_patterns
+from finance_analyzer.config import (
+    DEFAULT_OUTPUT_DIR,
+    DEFAULT_PDF_DIR,
+    DEFAULT_PRIVATE_DIR,
+    DEFAULT_RAW_CSV_DIR,
+    STALE_ACCOUNT_THRESHOLD_DAYS,
+    compile_extra_category_patterns,
+    load_extra_transfer_patterns,
+)
 from finance_analyzer.report import _json_safe
 
 from . import chat, jobs, ledger, pipeline_cache
@@ -30,7 +40,13 @@ try:
 except ImportError:
     pass
 
-app = FastAPI(title="Finance Analyzer API")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    pipeline_cache.warm_async()
+    yield
+
+
+app = FastAPI(title="Finance Analyzer API", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -105,6 +121,7 @@ async def upload(files: list[UploadFile]):
 def _run_pipeline_and_invalidate_cache():
     result = run_pipeline(DEFAULT_RAW_CSV_DIR, DEFAULT_PDF_DIR, DEFAULT_OUTPUT_DIR, "./logs", DEFAULT_PRIVATE_DIR)
     pipeline_cache.invalidate()
+    pipeline_cache.warm_async()
     return {"ok": result is not None}
 
 
@@ -117,6 +134,7 @@ def trigger_run():
 def _run_categorization_and_invalidate_cache():
     result = run_categorization(DEFAULT_OUTPUT_DIR)
     pipeline_cache.invalidate()
+    pipeline_cache.warm_async()
     return result
 
 
@@ -130,9 +148,67 @@ def trigger_categorize_ai():
 # Summaries
 # ---------------------------------------------------------------------------
 
+def _refresh_live_stale_accounts(summary: dict, today: date | None = None) -> dict:
+    """Recompute stale_accounts against today's date across every known account."""
+    as_of = today or date.today()
+    latest_by_account: dict[tuple[str, str], date] = {}
+
+    def _record(alias: str, acct_type: str, iso_str: str | None) -> None:
+        if not iso_str:
+            return
+        try:
+            parsed = date.fromisoformat(str(iso_str)[:10])
+        except ValueError:
+            return
+        key = (alias, acct_type)
+        if key not in latest_by_account or parsed > latest_by_account[key]:
+            latest_by_account[key] = parsed
+
+    breakdown = summary.get("breakdown_by_institution") or {}
+    starting = summary.get("starting_balances") or {}
+    for alias, info in starting.items():
+        acct_type = (breakdown.get(alias) or {}).get("account_type", "checking")
+        _record(alias, acct_type, info.get("latest_statement_date"))
+        _record(alias, acct_type, info.get("actual_current_balance_as_of"))
+
+    for alias, info in (summary.get("investment_balances") or {}).items():
+        _record(alias, "investment", info.get("as_of_date"))
+
+    try:
+        df = ledger.load_ledger("deterministic")
+        if not df.empty:
+            for (alias, acct_type), last_ts in df.groupby(["Account_Alias", "Account_Type"])["Date"].max().items():
+                if last_ts is not None and str(last_ts) != "NaT":
+                    _record(str(alias), str(acct_type), last_ts.date().isoformat())
+    except FileNotFoundError:
+        pass
+
+    if not latest_by_account:
+        return summary
+
+    stale = []
+    for (alias, acct_type), last_dt in latest_by_account.items():
+        threshold = STALE_ACCOUNT_THRESHOLD_DAYS.get(acct_type)
+        if threshold is None:
+            continue
+        days_stale = (as_of - last_dt).days
+        if days_stale > threshold:
+            stale.append({
+                "account_alias": alias,
+                "account_type": acct_type,
+                "last_activity_date": last_dt.isoformat(),
+                "days_stale": days_stale,
+                "threshold_days": threshold,
+            })
+
+    stale.sort(key=lambda r: r["days_stale"], reverse=True)
+    summary["stale_accounts"] = stale
+    return summary
+
+
 @app.get("/api/summary")
 def get_summary():
-    return _read_json_output("financial_summary.json")
+    return _refresh_live_stale_accounts(_read_json_output("financial_summary.json"))
 
 
 @app.get("/api/summary-ai")
@@ -146,17 +222,27 @@ def get_summary_ai():
 
 @app.get("/api/balance-report")
 def get_balance_report(start: str, end: str):
+    cached = pipeline_cache.get_report(start, end)
+    if cached is not None:
+        return cached
     master, opening_obs, closing_obs = pipeline_cache.get_parsed()
     if master is None:
         raise HTTPException(status_code=404, detail="No transactions parsed -- run the pipeline first.")
     try:
+        investment_obs = pipeline_cache.get_investment_observations()
+        ai_cache = load_category_cache(DEFAULT_OUTPUT_DIR)
         data = compute_period_report_data(
             master, opening_obs, closing_obs, start, end,
-            load_extra_transfer_patterns(DEFAULT_PRIVATE_DIR), compile_extra_category_patterns(DEFAULT_PRIVATE_DIR),
+            load_extra_transfer_patterns(DEFAULT_PRIVATE_DIR),
+            compile_extra_category_patterns(DEFAULT_PRIVATE_DIR),
+            investment_obs=investment_obs,
+            ai_category_cache=ai_cache,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return _json_safe(data)
+    safe = _json_safe(data)
+    pipeline_cache.set_report(start, end, safe)
+    return safe
 
 
 # ---------------------------------------------------------------------------

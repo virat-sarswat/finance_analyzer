@@ -197,8 +197,10 @@ def extract_account_discriminator(text: str):
             return m.group(1)
     return None
 
-def is_internal_transfer(desc: str, extra_patterns: tuple = ()) -> bool:
+def is_internal_transfer(desc: str, extra_patterns: tuple = (), extra_category_patterns: dict = None) -> bool:
     text = str(desc)
+    if extra_category_patterns and any(p.search(text) for pats in extra_category_patterns.values() for p in pats):
+        return False
     if any(p.search(text) for p in _FORCE_TRANSFER_RE):
         return True
     if is_income(text):
@@ -224,10 +226,11 @@ def is_interest_charge(desc: str) -> bool:
 def assign_category(desc: str, extra_category_patterns: dict = None) -> str:
     text = str(desc)
     extra_category_patterns = extra_category_patterns or {}
-    for category, patterns in _CATEGORY_RE.items():
+    for category, patterns in extra_category_patterns.items():
         if any(p.search(text) for p in patterns):
             return category
-        if any(p.search(text) for p in extra_category_patterns.get(category, ())):
+    for category, patterns in _CATEGORY_RE.items():
+        if any(p.search(text) for p in patterns):
             return category
     return "Other Discretionary"
 

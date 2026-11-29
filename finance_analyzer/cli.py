@@ -10,13 +10,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime
 
 import pandas as pd
 
 from . import db
-from .config import DEFAULT_LOG_DIR, DEFAULT_OUTPUT_DIR, DEFAULT_PDF_DIR, DEFAULT_PRIVATE_DIR, DEFAULT_RAW_CSV_DIR, HEALTH_SCORE_EXCLUDED_CATEGORIES, MERCHANT_CANONICALIZATION_FILENAME, STALE_ACCOUNT_THRESHOLD_DAYS, compile_extra_category_patterns, compile_extra_merchant_canonicalization, load_extra_transfer_patterns
+from .config import DEFAULT_LOG_DIR, DEFAULT_OUTPUT_DIR, DEFAULT_PDF_DIR, DEFAULT_PRIVATE_DIR, DEFAULT_RAW_CSV_DIR, HEALTH_SCORE_EXCLUDED_CATEGORIES, MERCHANT_CANONICALIZATION_FILENAME, STALE_ACCOUNT_THRESHOLD_DAYS, compile_extra_category_patterns, compile_extra_merchant_canonicalization, load_extra_amount_category_rules, load_extra_transfer_patterns
 from .diagnostics import diagnose_credit_card_sign_conventions, diagnose_institution_identity
 from .discover import run_discovery
 from .identify import ACCOUNT_OVERRIDES_FILENAME, load_account_overrides
@@ -166,22 +167,141 @@ def _parse_all_sources(raw_csv_dir: str, pdf_dir: str, account_overrides: dict =
 
     return master, opening_balance_observations, closing_balance_observations, investment_value_observations, future_dated_count, cache_stats
 
-def compute_period_report_data(master: pd.DataFrame, opening_obs: list, closing_obs: list, start_date, end_date, extra_transfer_patterns: tuple = (), extra_category_patterns: dict = None) -> dict:
+def _summarize_investments_for_window(investment_obs: list | None, start_ts: pd.Timestamp, end_ts: pd.Timestamp) -> dict:
+    """For each investment account, pick the latest value observation <= start_ts
+    (or earliest available if none <= start_ts) and <= end_ts."""
+    if not investment_obs:
+        return {"accounts": {}, "total_start": None, "total_end": None, "net_change": None}
+    by_alias: dict[str, list[tuple[str, float]]] = {}
+    for obs in investment_obs:
+        alias = obs.get("account_alias")
+        if not alias:
+            inst = obs.get("institution")
+            disc = obs.get("discriminator")
+            alias = f"{inst} ...{disc}" if (inst and disc) else inst
+        as_of = obs.get("as_of_date")
+        val = obs.get("value") if obs.get("value") is not None else obs.get("balance")
+        if alias and as_of and val is not None:
+            by_alias.setdefault(alias, []).append((str(as_of)[:10], float(val)))
+
+    start_iso = start_ts.date().isoformat()
+    end_iso = end_ts.date().isoformat()
+    accounts = {}
+    total_start = 0.0
+    total_end = 0.0
+    has_start = False
+    has_end = False
+
+    for alias in sorted(by_alias):
+        pts = sorted(by_alias[alias], key=lambda x: x[0])
+        before_start = [p for p in pts if p[0] <= start_iso]
+        before_end = [p for p in pts if p[0] <= end_iso]
+        start_pt = before_start[-1] if before_start else None
+        end_pt = before_end[-1] if before_end else None
+        if start_pt is None and end_pt is None:
+            continue
+        sv = start_pt[1] if start_pt else None
+        ev = end_pt[1] if end_pt else None
+        if sv is not None:
+            total_start += sv
+            has_start = True
+        if ev is not None:
+            total_end += ev
+            has_end = True
+        accounts[alias] = {
+            "start_value": round(sv, 2) if sv is not None else None,
+            "start_as_of": start_pt[0] if start_pt else None,
+            "end_value": round(ev, 2) if ev is not None else None,
+            "end_as_of": end_pt[0] if end_pt else None,
+            "net_change": round(ev - sv, 2) if (sv is not None and ev is not None) else None,
+        }
+
+    return {
+        "accounts": accounts,
+        "total_start": round(total_start, 2) if has_start else None,
+        "total_end": round(total_end, 2) if has_end else None,
+        "net_change": round(total_end - total_start, 2) if (has_start and has_end) else None,
+    }
+
+
+def _build_spending_habits(
+    df: pd.DataFrame,
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+    extra_transfer_patterns: tuple,
+    extra_category_patterns: dict | None,
+    ai_category_cache: dict | None,
+) -> dict:
+    window = df[(df['Date'] >= start_ts) & (df['Date'] <= end_ts)].copy()
+    window['Is_Transfer'] = window['Raw_Desc'].apply(lambda d: is_internal_transfer(d, extra_transfer_patterns, extra_category_patterns))
+    filtered = window[~window['Is_Transfer']].copy()
+    filtered['Category'] = filtered['Raw_Desc'].apply(lambda d: assign_category(d, extra_category_patterns))
+    for cat, pat, amt in load_extra_amount_category_rules(DEFAULT_PRIVATE_DIR):
+        amt_mask = filtered['Raw_Desc'].astype(str).apply(lambda d: bool(pat.search(d))) & (filtered['Amount'].round(2) == round(amt, 2))
+        filtered.loc[amt_mask, 'Category'] = cat
+    if ai_category_cache:
+        def _norm_merchant(s: str) -> str:
+            s = re.sub(r'\bindn:.*$', '', s, flags=re.IGNORECASE)
+            s = re.sub(r'\bperson_\d+\b|\d+', '', s, flags=re.IGNORECASE)
+            return re.sub(r'\s+', ' ', s).strip().lower()
+
+        by_merchant = {}
+        by_norm = {}
+        for k, cat in ai_category_cache.items():
+            m_name = k.split("|", 1)[0].strip()
+            if m_name not in by_merchant or by_merchant[m_name] == "Other Discretionary":
+                by_merchant[m_name] = cat
+            nm = _norm_merchant(m_name)
+            if nm and (nm not in by_norm or by_norm[nm] == "Other Discretionary"):
+                by_norm[nm] = cat
+        spend_mask = filtered['Amount'] < 0
+        def _resolve_ai_cat(r):
+            cm = str(r['Clean_Merchant']).strip()
+            rd = str(r['Raw_Desc']).strip()
+            ai_cat = ai_category_cache.get(
+                f"{cm}|{rd}",
+                by_merchant.get(cm) or by_norm.get(_norm_merchant(cm)),
+            )
+            if ai_cat and (ai_cat != "Other Discretionary" or r['Category'] == "Other Discretionary"):
+                return ai_cat
+            return r['Category']
+        filtered.loc[spend_mask, 'Category'] = filtered.loc[spend_mask].apply(_resolve_ai_cat, axis=1)
+    filtered = filtered[filtered['Category'] != 'Investments & Savings'].copy()
+    filtered['Month_Year'] = filtered['Date'].dt.to_period('M').astype(str)
+
+    is_inc_mask = filtered['Raw_Desc'].apply(is_income)
+    spend_df = filtered[(filtered['Amount'] < 0) & (~is_inc_mask) & (filtered['Clean_Merchant'] != "Unknown")]
+    monthly_spend = {
+        k: round(v, 2) for k, v in
+        filtered[filtered['Amount'] < 0].groupby('Month_Year')['Amount'].sum().abs().to_dict().items()
+    }
+    return {
+        "total_spend": round(sum(monthly_spend.values()), 2),
+        "category_totals": compute_category_totals_all_time(filtered),
+        "top_merchants": {k: round(v, 2) for k, v in spend_df.groupby('Clean_Merchant')['Amount'].sum().abs().sort_values(ascending=False).head(20).to_dict().items()},
+        "monthly_spend": monthly_spend,
+        "recurring_charges": detect_recurring_charges(filtered),
+    }
+
+
+def compute_period_report_data(
+    master: pd.DataFrame,
+    opening_obs: list,
+    closing_obs: list,
+    start_date,
+    end_date,
+    extra_transfer_patterns: tuple = (),
+    extra_category_patterns: dict = None,
+    investment_obs: list | None = None,
+    ai_category_cache: dict | None = None,
+) -> dict:
     """The compute-only half of generate_period_report(): given an
     already-parsed-and-deduplicated `master` (internal transfers included --
     see compute_starting_balances' docstring for why), returns
-    {"period", "credit_period", "credit_habits"} as plain dicts, no file
-    I/O. Split out so a caller that already has `master` in memory (e.g.
-    the backend API, via pipeline_cache) doesn't have to re-parse every
-    PDF (~150s) just to answer a different date range.
-
-    extra_transfer_patterns: compiled patterns from
-    load_extra_transfer_patterns(private_dir), forwarded into
-    is_internal_transfer so a user's own private transfer phrasing is
-    still recognized here, not just in run_pipeline().
-    extra_category_patterns: compiled patterns from
-    compile_extra_category_patterns(private_dir), forwarded into
-    assign_category the same way.
+    {"period", "credit_period", "credit_habits", "all_habits", ...} as plain
+    dicts, no file I/O. Split out so a caller that already has `master` in
+    memory (e.g. the backend API, via pipeline_cache) doesn't have to
+    re-parse every PDF (~150s) just to answer a different date range.
     """
     cash = master[master['Account_Type'].isin(['checking', 'savings'])]
     period = compute_period_balances(cash, opening_obs, closing_obs, start_date, end_date)
@@ -193,33 +313,41 @@ def compute_period_report_data(master: pd.DataFrame, opening_obs: list, closing_
     credit = master[master['Account_Type'] == 'credit_card']
     credit_period = compute_period_balances(credit, opening_obs, closing_obs, start_date, end_date, invert_sign=True)
 
-    # Spending habits (category mix, top merchants, monthly totals,
-    # recurring charges) for whatever was actually CHARGED in this window
-    # -- payments toward the balance are excluded as internal transfers,
-    # same treatment as the main report's category/merchant breakdowns,
-    # so a payment posting doesn't get double-counted as "spend."
     start_ts, end_ts = pd.Timestamp(start_date), pd.Timestamp(end_date)
-    cc_window = credit[(credit['Date'] >= start_ts) & (credit['Date'] <= end_ts)].copy()
-    cc_window['Is_Transfer'] = cc_window['Raw_Desc'].apply(lambda d: is_internal_transfer(d, extra_transfer_patterns))
-    cc_filtered = cc_window[~cc_window['Is_Transfer']].copy()
-    cc_filtered['Category'] = cc_filtered['Raw_Desc'].apply(lambda d: assign_category(d, extra_category_patterns))
-    cc_filtered['Month_Year'] = cc_filtered['Date'].dt.to_period('M').astype(str)
+    credit_habits = _build_spending_habits(credit, start_ts, end_ts, extra_transfer_patterns, extra_category_patterns, ai_category_cache)
+    all_spend_accounts = master[master['Account_Type'].isin(['checking', 'savings', 'credit_card'])]
+    all_habits = _build_spending_habits(all_spend_accounts, start_ts, end_ts, extra_transfer_patterns, extra_category_patterns, ai_category_cache)
 
-    is_inc_mask = cc_filtered['Raw_Desc'].apply(is_income)
-    spend_df = cc_filtered[(cc_filtered['Amount'] < 0) & (~is_inc_mask) & (cc_filtered['Clean_Merchant'] != "Unknown")]
-    monthly_spend = {
-        k: round(v, 2) for k, v in
-        cc_filtered[cc_filtered['Amount'] < 0].groupby('Month_Year')['Amount'].sum().abs().to_dict().items()
-    }
-    credit_habits = {
-        "total_spend": round(sum(monthly_spend.values()), 2),
-        "category_totals": compute_category_totals_all_time(cc_filtered),
-        "top_merchants": {k: round(v, 2) for k, v in spend_df.groupby('Clean_Merchant')['Amount'].sum().abs().sort_values(ascending=False).head(20).to_dict().items()},
-        "monthly_spend": monthly_spend,
-        "recurring_charges": detect_recurring_charges(cc_filtered),
-    }
+    cash_window = cash[(cash['Date'] >= start_ts) & (cash['Date'] <= end_ts)]
+    inv_mask = cash_window['Raw_Desc'].str.contains(
+        r"fidelity|fid\s*bkg\s*svc|fidbkgsvc|robinhood|vanguard|schwab|etrade",
+        case=False,
+        na=False,
+        regex=True,
+    )
+    # Net cash moved from checking/savings into investment/brokerage accounts
+    # (outflows are negative, inflows back to checking are positive -> negate sum).
+    moved_to_investments = round(float(-cash_window.loc[inv_mask, 'Amount'].sum()), 2) if not cash_window.empty else 0.0
+    investment_transfers = [
+        {
+            "date": row.Date.date().isoformat() if pd.notna(row.Date) else "",
+            "institution": str(row.Institution),
+            "merchant": str(row.Clean_Merchant),
+            "amount": round(float(row.Amount), 2),
+        }
+        for row in cash_window.loc[inv_mask, ['Date', 'Institution', 'Clean_Merchant', 'Amount']].sort_values('Date').itertuples()
+    ] if not cash_window.empty else []
+    investments = _summarize_investments_for_window(investment_obs, start_ts, end_ts)
 
-    return {"period": period, "credit_period": credit_period, "credit_habits": credit_habits}
+    return {
+        "period": period,
+        "credit_period": credit_period,
+        "credit_habits": credit_habits,
+        "all_habits": all_habits,
+        "investments": investments,
+        "moved_to_investments": moved_to_investments,
+        "investment_transfers": investment_transfers,
+    }
 
 def generate_period_report(
     start_date, end_date,
@@ -348,7 +476,7 @@ def run_pipeline(
 
     extra_transfer_patterns = load_extra_transfer_patterns(private_dir)
     extra_category_patterns = compile_extra_category_patterns(private_dir)
-    master['Is_Transfer'] = master['Raw_Desc'].apply(lambda d: is_internal_transfer(d, extra_transfer_patterns))
+    master['Is_Transfer'] = master['Raw_Desc'].apply(lambda d: is_internal_transfer(d, extra_transfer_patterns, extra_category_patterns))
     filtered = master[~master['Is_Transfer']].copy()
     transfers_count = int(master['Is_Transfer'].sum())
 
@@ -574,7 +702,16 @@ def run_pipeline(
         credit_card_anchor_dates = get_statement_anchor_dates(credit_for_chart, closing_balance_observations)
 
     filtered['Category'] = filtered['Raw_Desc'].apply(lambda d: assign_category(d, extra_category_patterns))
-    filtered['Is_Income'] = filtered['Raw_Desc'].apply(is_income)
+    for cat, pat, amt in load_extra_amount_category_rules(private_dir):
+        amt_mask = filtered['Raw_Desc'].astype(str).apply(lambda d: bool(pat.search(d))) & (filtered['Amount'].round(2) == round(amt, 2))
+        filtered.loc[amt_mask, 'Category'] = cat
+    filtered['Is_Income'] = (
+        filtered['Account_Type'].isin(['checking', 'savings'])
+        & (filtered['Amount'] > 0)
+        & filtered['Raw_Desc'].apply(is_income)
+    )
+    filtered.loc[filtered['Is_Income'], 'Category'] = 'Income'
+    filtered.loc[(filtered['Account_Type'] == 'credit_card') & (filtered['Amount'] > 0), 'Category'] = 'Card Credit / Refund'
 
     filtered['Suspicious_Positive_Expense'] = (
         (filtered['Amount'] > 0) & (filtered['Category'] != 'Other Discretionary')
@@ -654,11 +791,12 @@ def run_pipeline(
 
     source_totals = {}
     for inst, grp in filtered.groupby('Account_Alias'):
-        inst_inflow = grp[grp['Amount'] > 0]['Amount'].sum()
+        inst_acct_type = grp['Account_Type'].iloc[0]
+        inst_inflow = 0.0 if inst_acct_type == 'credit_card' else grp[grp['Amount'] > 0]['Amount'].sum()
         inst_outflow = grp[grp['Amount'] < 0]['Amount'].sum().__abs__()
         cat_breakdown = grp[grp['Amount'] < 0].groupby('Category')['Amount'].sum().abs().to_dict()
         source_totals[inst] = {
-            "account_type": grp['Account_Type'].iloc[0],
+            "account_type": inst_acct_type,
             "total_transactions": len(grp),
             "total_inflow": round(inst_inflow, 2),
             "total_outflow": round(inst_outflow, 2),

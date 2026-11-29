@@ -61,7 +61,6 @@ def test_clean_merchant_canonicalizes_known_cross_format_payee():
 @pytest.mark.parametrize("desc", [
     "PAYROLL DIRECT DEP ACME CORP",
     "IRS TREAS 310 TAX REF",
-    "ZELLE PAYMENT RECEIVED FROM JOHN",
 ])
 def test_is_income_true(desc):
     assert pf.is_income(desc) is True
@@ -89,10 +88,10 @@ def test_is_internal_transfer_zelle_scheduled_payment_with_inserted_word():
     # catch this.
     assert pf.is_internal_transfer("ZELLE SCHEDULED PAYMENT TO JANE DOE") is True
 
-def test_is_internal_transfer_false_when_also_income():
-    # is_income short-circuits is_internal_transfer -- an incoming Zelle
-    # payment should count as income, not get excluded as a transfer.
-    assert pf.is_internal_transfer("ZELLE PAYMENT RECEIVED FROM JANE DOE") is False
+def test_is_internal_transfer_zelle_always_transfer():
+    assert pf.is_internal_transfer("ZELLE PAYMENT RECEIVED FROM JANE DOE") is True
+    assert pf.is_internal_transfer("QUICKPAY WITH ZELLE PAYMENT FROM JANE DOE") is True
+    assert pf.is_income("ZELLE PAYMENT RECEIVED FROM JOHN") is False
 
 def test_is_credit_card_refund_true():
     assert pf.is_credit_card_refund("MERCHANDISE CREDIT ADJ") is True

@@ -13,9 +13,12 @@ Deliberately NOT wired into the default `python process_finances.py` run
 key still gets the full deterministic report untouched.
 """
 
+import inspect
 import json
 import logging
 import os
+import re
+from collections import Counter
 
 import pandas as pd
 
@@ -27,7 +30,7 @@ from .report import _json_safe, generate_ai_category_report
 logger = logging.getLogger(__name__)
 
 AI_CATEGORY_CACHE_FILENAME = "ai_category_cache.json"
-CATEGORIES = list(CATEGORY_RULES.keys()) + ["Other Discretionary"]
+CATEGORIES = list(CATEGORY_RULES.keys()) + ["Entertainment & Recreation", "Other Discretionary"]
 BATCH_SIZE = 50
 MODEL = "gemini-2.5-flash"
 FALLBACK_MODEL = "gemini-3.6-flash"
@@ -77,7 +80,25 @@ def build_client():
     from google import genai
     return genai.Client(api_key=api_key)
 
-def categorize_batch(client, pairs: list) -> dict:
+_CITY_STATE_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z. ]{2,20}\s+(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC))\b",
+    re.IGNORECASE,
+)
+
+
+def infer_home_cities(ledger: pd.DataFrame, top_n: int = 8) -> list[str]:
+    """Infer the user's usual local city/state pairs from frequent spend
+    merchants so out-of-town expenses can be recognized as Travel."""
+    spend = ledger[ledger['Amount'] < 0]
+    counts: Counter[str] = Counter()
+    for text in spend['Merchant'].dropna().astype(str):
+        m = _CITY_STATE_RE.search(text)
+        if m:
+            counts[m.group(1).title()] += 1
+    return [city for city, _ in counts.most_common(top_n)]
+
+
+def categorize_batch(client, pairs: list, home_cities: list[str] | None = None) -> dict:
     """One Gemini call for up to BATCH_SIZE (merchant, memo) pairs.
     Returns {cache_key: category}. Raises on API/parse failure -- the
     caller decides the fallback, this never silently mis-categorizes.
@@ -87,11 +108,36 @@ def categorize_batch(client, pairs: list) -> dict:
     model-level retry, distinct from and tried before the caller's own
     deterministic-category fallback for when BOTH models fail."""
     items = [{"index": i, "merchant": str(m), "memo": str(me)} for i, (m, me) in enumerate(pairs)]
+    home_ctx = (
+        f"The user's usual home area includes these frequent local cities: {', '.join(home_cities)}. "
+        if home_cities else ""
+    )
     prompt = (
         "Classify each transaction below into EXACTLY ONE of these categories: "
-        f"{CATEGORIES}. Respond with a JSON array of objects "
-        '{"index": int, "category": str}, one entry per input item. '
-        'Use "Other Discretionary" only if truly nothing else fits.\n\n'
+        f"{CATEGORIES}.\n"
+        "Rules:\n"
+        "- Fold related expenses into the main buckets rather than leaving them in 'Other Discretionary'. "
+        "Use 'Other Discretionary' only if truly nothing else fits.\n"
+        "- Travel: flights/airlines, Airbnb/hotels/resorts/lodging, car rentals/bookings (Hertz, Avis, Enterprise, Turo, etc.), "
+        "airport expenses (airport parking, lounges, shuttles, TSA/Global Entry, airport shops/dining), foreign-currency purchases, "
+        f"and expenses clearly incurred out-of-town/on vacation outside the user's usual home area. {home_ctx}\n"
+        "- Dining & Entertainment (Eating Out): restaurants, cafes, coffee shops, bakeries, fast food, bars, and food takeout/delivery "
+        "(DoorDash, Uber Eats, Grubhub). Do NOT put liquor stores (use Groceries & Essentials), adventure parks, ski resorts, or event tickets here.\n"
+        "- Entertainment & Recreation: movies/cinemas, streaming (Netflix, Spotify, etc.), concerts/event tickets (Ticketmaster, Ticketsatwork), "
+        "ski resorts, skating rinks, bowling, and adventure/trampoline parks (Kids Empire, Funplex, Rock N Air, Love Skate).\n"
+        "- Childcare & Education: daycare, schools, tuition, STEM/after-school academies, tutoring, camps, "
+        "and kids' coaching/lessons (e.g., tennis coaching, swim, music/dance classes).\n"
+        "- Auto & Loans: strictly auto loans/leases (Wells Fargo Auto, Ally Auto) and car dealers/repairs/service. "
+        "Do NOT put gas stations, EV charging, tolls/EZPass, furniture/retail (Wayfair / Wf 866-263-), or retail 'Auto Pymt' bill-pays "
+        "(e.g. Macys Des:Auto Pymt -> Shopping & Discretionary, Best Buy Des:Auto Pymt -> Home Improvement & Retail) here.\n"
+        "- Transportation: local gas stations (Exxon, Exxonmobil, Shell, Costco Gas), EV charging (Tesla Supercharger), "
+        "tolls (EZPass, NJ Ezpass), DMV/MVC (Njmvc), commuter rail/transit, local Uber/Lyft, local parking.\n"
+        "- Home Improvement & Retail: Lowe's, Home Depot, Wayfair (Wf Wayfair, Wf 866-263-), furniture stores, electronics/appliances (Best Buy).\n"
+        "- Groceries & Essentials: supermarkets, grocery stores, warehouse clubs, liquor stores, pharmacies/household essentials.\n"
+        "- Shopping & Discretionary: retail/clothing/electronics, salons/personal care, and cloud/AI/software subscriptions "
+        "(Google Cloud, AWS, Google One, Anthropic/Claude, LinkedIn Premium).\n"
+        "- Health & Fitness: doctors, hospitals/medical e-bills (JFK Ebill), dental, pharmacies, gyms/fitness.\n\n"
+        'Respond with a JSON array of objects {"index": int, "category": str}, one entry per input item.\n\n'
         f"Transactions: {json.dumps(items)}"
     )
     try:
@@ -116,24 +162,27 @@ def categorize_batch(client, pairs: list) -> dict:
         result[cache_key(merchant, memo)] = cat
     return result
 
-def categorize_with_ai(ledger: pd.DataFrame, output_dir: str, client=None) -> pd.DataFrame:
+def categorize_with_ai(ledger: pd.DataFrame, output_dir: str, client=None, refresh: bool = False) -> pd.DataFrame:
     """Returns a COPY of `ledger` with Category re-evaluated by Gemini
     wherever a call succeeded, falling back to the existing deterministic
     Category for anything a batch failed on or that was never sent (income
     rows aren't re-evaluated -- categorization is about spend). Never
     hard-fails the whole run over one bad batch."""
-    cache = load_category_cache(output_dir)
+    cache = {} if refresh else load_category_cache(output_dir)
     pairs = get_unique_pairs(ledger)
     to_fetch = [p for p in pairs if cache_key(*p) not in cache]
+    home_cities = infer_home_cities(ledger)
 
-    logger.info(f"AI categorization: {len(pairs)} unique merchant/memo pairs, {len(to_fetch)} not yet cached.")
+    logger.info(f"AI categorization: {len(pairs)} unique merchant/memo pairs, {len(to_fetch)} to fetch (refresh={refresh}).")
 
     if to_fetch:
         client = client or build_client()
+        accepts_home = "home_cities" in inspect.signature(categorize_batch).parameters
         for i in range(0, len(to_fetch), BATCH_SIZE):
             batch = to_fetch[i:i + BATCH_SIZE]
             try:
-                cache.update(categorize_batch(client, batch))
+                batch_res = categorize_batch(client, batch, home_cities=home_cities) if accepts_home else categorize_batch(client, batch)
+                cache.update(batch_res)
             except Exception as e:
                 logger.warning(
                     f"Gemini categorization batch failed ({e}); keeping the deterministic "
@@ -141,26 +190,39 @@ def categorize_with_ai(ledger: pd.DataFrame, output_dir: str, client=None) -> pd
                 )
         save_category_cache(output_dir, cache)
 
-    # Mirrors the categorized pairs into MongoDB's `transactions`
+    result = ledger.copy()
+    mask = result['Amount'] < 0
+    # Never let AI overwrite an explicit user-configured override on a redacted
+    # Person_N Zelle/P2P row (Gemini only sees PERSON_N, not the real name).
+    keep_det = (
+        (result['Category'] != 'Other Discretionary')
+        & (
+            result['Merchant'].astype(str).str.contains(r'Person_\d+', case=False, na=False)
+            | result['Memo'].astype(str).str.contains(r'Person_\d+', case=False, na=False)
+        )
+    )
+    apply_mask = mask & (~keep_det)
+    result.loc[apply_mask, 'Category'] = result.loc[apply_mask].apply(
+        lambda r: cache.get(cache_key(r['Merchant'], r['Memo']), r['Category']), axis=1
+    )
+
+    # Mirrors the final categorized pairs into MongoDB's `transactions`
     # collection (an `ai_category` field on the same docs the deterministic
     # ledger already lives in -- see db.bulk_update_ai_categories) so
     # /api/transactions?source=ai can query Mongo directly instead of
-    # re-reading redacted_ledger_ai.csv on every request, same as the
-    # deterministic path already does. This is a consistency improvement,
-    # not what avoids repeat Gemini calls -- that's already handled above
-    # by the on-disk cache. Never blocks the CSV/JSON/HTML outputs below.
-    pairs_with_category = [(m, memo, cache[cache_key(m, memo)]) for m, memo in pairs if cache_key(m, memo) in cache]
+    # re-reading redacted_ledger_ai.csv on every request.
+    final_pairs = (
+        result.loc[mask, ['Merchant', 'Memo', 'Category']]
+        .drop_duplicates(subset=['Merchant', 'Memo'])
+        .itertuples(index=False, name=None)
+    )
+    pairs_with_category = [(m, memo, cat) for m, memo, cat in final_pairs if cache_key(m, memo) in cache or cat != 'Other Discretionary']
     try:
         modified = db.bulk_update_ai_categories(pairs_with_category)
         logger.info(f"Mirrored AI categories into MongoDB: {modified} transaction doc(s) updated.")
     except db.MongoUnavailable as e:
         logger.warning(f"Could not mirror AI categories into MongoDB ({e}) -- /api/transactions?source=ai will fall back to redacted_ledger_ai.csv.")
 
-    result = ledger.copy()
-    mask = result['Amount'] < 0
-    result.loc[mask, 'Category'] = result.loc[mask].apply(
-        lambda r: cache.get(cache_key(r['Merchant'], r['Memo']), r['Category']), axis=1
-    )
     return result
 
 def build_category_changes(original: pd.DataFrame, ai: pd.DataFrame) -> list:
@@ -184,7 +246,7 @@ def build_category_changes(original: pd.DataFrame, ai: pd.DataFrame) -> list:
         for r in grouped.itertuples()
     ]
 
-def run_categorization(output_dir: str = DEFAULT_OUTPUT_DIR) -> dict:
+def run_categorization(output_dir: str = DEFAULT_OUTPUT_DIR, refresh: bool = False) -> dict:
     """The end-to-end opt-in AI categorization step: load
     redacted_ledger.csv, re-evaluate categories with Gemini, recompute the
     category-dependent aggregates, and write redacted_ledger_ai.csv +
@@ -199,7 +261,7 @@ def run_categorization(output_dir: str = DEFAULT_OUTPUT_DIR) -> dict:
     logger.info("=== Starting Gemini-assisted category re-evaluation (opt-in) ===")
 
     original = load_ledger(output_dir)
-    ai = categorize_with_ai(original, output_dir)
+    ai = categorize_with_ai(original, output_dir, refresh=refresh)
 
     ai['Clean_Merchant'] = ai['Merchant']  # detect_recurring_charges' expected column name
     category_totals_all_time = compute_category_totals_all_time(ai)

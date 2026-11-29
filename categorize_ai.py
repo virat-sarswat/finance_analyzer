@@ -32,7 +32,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Re-evaluate transaction categories with Gemini (opt-in, redacted data only).")
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--log-dir", default=DEFAULT_LOG_DIR)
+    parser.add_argument("--refresh", action="store_true", help="Ignore cached AI categories and re-evaluate all merchants.")
     args = parser.parse_args()
 
     setup_logging(args.log_dir)
-    run_categorization(args.output_dir)
+    run_categorization(args.output_dir, refresh=args.refresh)

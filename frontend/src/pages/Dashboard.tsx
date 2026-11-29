@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, BarChart, Bar, Brush, ReferenceLine } from "recharts";
 import { getSummary, getSummaryAi, getManualAssets } from "../api/client";
-import { money, fmtMonth, CHART_COLORS } from "../utils";
+import { money, fmtMonth, CHART_COLORS, formatDurationDays } from "../utils";
 
 const CASH_FLOW_LINES = [
   { key: "Income", color: "#3ecf8e" },
@@ -49,10 +49,33 @@ function shiftMonth(m: string, delta: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
+function monthDateWindow(ym: string): { start: string; end: string } {
+  const [y, m] = ym.split("-").map(Number);
+  const lastDay = new Date(y, m, 0).getDate();
+  const mm = String(m).padStart(2, "0");
+  return {
+    start: `${y}-${mm}-01`,
+    end: `${y}-${mm}-${String(lastDay).padStart(2, "0")}`,
+  };
+}
+
+type CashFlowPoint = {
+  month: string;
+  rawMonth: string;
+  Income?: number;
+  Expense?: number;
+  Balance?: number;
+  Liabilities?: number;
+  "Net Worth (Cash)"?: number;
+  Investments?: number;
+  "Net Worth (Total)"?: number;
+};
+
 export default function Dashboard() {
   const navigate = useNavigate();
   const [yZoomed, setYZoomed] = useState(false);
   const [hiddenLines, setHiddenLines] = useState<Set<string>>(new Set());
+  const [selectedPoint, setSelectedPoint] = useState<CashFlowPoint | null>(null);
   const { data, isLoading, error } = useQuery({ queryKey: ["summary"], queryFn: getSummary });
   // AI categorization is opt-in (see AiCategorization.tsx) -- a 404 here just
   // means it hasn't been run yet, not an error worth surfacing or retrying.
@@ -131,6 +154,7 @@ export default function Dashboard() {
       const netWorthCash = lastKnownBalance !== undefined && lastKnownLiabilities !== undefined ? lastKnownBalance - lastKnownLiabilities : undefined;
       return {
         month: fmtMonth(m),
+        rawMonth: m,
         Income: data.monthly_cash_flow[m].total_inflow,
         Expense: data.monthly_cash_flow[m].outflow,
         Balance: lastKnownBalance,
@@ -277,11 +301,49 @@ export default function Dashboard() {
     navigate(`/transactions?${usingAi ? "source=ai&" : ""}search=${encodeURIComponent(merchant)}`);
   }
 
+  const staleAccounts = data.stale_accounts ?? [];
+  const maxDaysStale = staleAccounts.length > 0 ? Math.max(...staleAccounts.map((s) => s.days_stale)) : 0;
+
   return (
     <div>
       <h1>Dashboard</h1>
       <div className="empty" style={{ marginBottom: "1.5rem" }}>
-        {String(data.metadata.date_range)} &middot; {Number(data.metadata.total_analyzed_transactions).toLocaleString()} transactions
+        {String(data.metadata.date_range)}
+        {staleAccounts.length > 0 && (
+          <span className="stale-badge-wrap">
+            <span
+              className="badge-warn stale-badge-trigger"
+              tabIndex={0}
+              aria-describedby="dashboard-stale-tooltip"
+            >
+              Stale by {formatDurationDays(maxDaysStale)}
+            </span>
+            <div id="dashboard-stale-tooltip" role="tooltip" className="stale-tooltip">
+              <strong className="warn">
+                Missing statements ({staleAccounts.length} {staleAccounts.length === 1 ? "account" : "accounts"})
+              </strong>
+              <div style={{ color: "var(--muted)", marginTop: "0.2rem" }}>
+                Upload newer statements for all listed accounts to clear this badge:
+              </div>
+              <ul className="stale-tooltip-list">
+                {staleAccounts.map((s) => (
+                  <li key={s.account_alias}>
+                    <div>
+                      <div style={{ fontWeight: 600 }}>{s.account_alias}</div>
+                      <div style={{ color: "var(--muted)", fontSize: "0.74rem" }}>
+                        {s.account_type.replace(/_/g, " ")} &middot; upload after {s.last_activity_date}
+                      </div>
+                    </div>
+                    <span className="warn" style={{ whiteSpace: "nowrap", fontWeight: 600 }}>
+                      {formatDurationDays(s.days_stale)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </span>
+        )}{" "}
+        &middot; {Number(data.metadata.total_analyzed_transactions).toLocaleString()} transactions
       </div>
 
       {data.stale_accounts.length > 0 && (
@@ -459,11 +521,40 @@ export default function Dashboard() {
           {/* key forces a full remount on toggle -- recharts' ResponsiveContainer
               doesn't reliably re-layout an axis-domain-only change without an
               actual resize event, and this chart's toggle is exactly that. */}
-          <LineChart key={yZoomed ? "zoomed" : "full"} data={cashFlowSeries}>
+          <LineChart
+            key={yZoomed ? "zoomed" : "full"}
+            data={cashFlowSeries}
+            style={{ cursor: "pointer" }}
+            onClick={(state) => {
+              const idx = state?.activeTooltipIndex != null ? Number(state.activeTooltipIndex) : -1;
+              const point =
+                (Number.isInteger(idx) && idx >= 0 ? cashFlowSeries[idx] : undefined) ??
+                (state?.activeLabel != null ? cashFlowSeries.find((p) => p.month === String(state.activeLabel)) : undefined);
+              if (!point) return;
+              setSelectedPoint((prev) => (prev?.rawMonth === point.rawMonth ? null : point));
+            }}
+          >
             <CartesianGrid stroke="#232838" />
             <XAxis dataKey="month" stroke="#8b93a7" fontSize={12} />
             <YAxis domain={yDomain} stroke="#8b93a7" fontSize={12} tickFormatter={(v) => money(v)} width={90} allowDataOverflow />
-            <Tooltip formatter={(v: number) => money(v)} contentStyle={{ background: "#131722", border: "1px solid #232838" }} />
+            <Tooltip
+              content={({ active, payload, label }) => {
+                if (!active || !payload || payload.length === 0) return null;
+                return (
+                  <div style={{ background: "#131722", border: "1px solid #232838", borderRadius: 8, padding: "0.65rem 0.85rem", fontSize: "0.85rem" }}>
+                    <div style={{ fontWeight: 600, marginBottom: "0.35rem" }}>{label}</div>
+                    {payload.map((entry) => (
+                      <div key={String(entry.dataKey)} style={{ color: entry.color, margin: "0.15rem 0" }}>
+                        {entry.name} : {money(typeof entry.value === "number" ? entry.value : Number(entry.value))}
+                      </div>
+                    ))}
+                    <div className="empty" style={{ fontSize: "0.75rem", marginTop: "0.4rem" }}>
+                      Click anywhere on this month to drill down
+                    </div>
+                  </div>
+                );
+              }}
+            />
             <Legend
               onClick={(e) => toggleLine(e.dataKey as string)}
               wrapperStyle={{ cursor: "pointer" }}
@@ -491,6 +582,113 @@ export default function Dashboard() {
           Balance/Liabilities run off the top of the chart at this scale -- that's expected, it's zoomed to Income/Expense's own range.
         </p>
       )}
+      {selectedPoint && (() => {
+        const { start, end } = monthDateWindow(selectedPoint.rawMonth);
+        const txnQuery = `${usingAi ? "source=ai&" : ""}start=${start}&end=${end}`;
+        const balanceUrl = `/balance-report?start=${start}&end=${end}`;
+        const monthCats = Object.entries(categorySpendingSource[selectedPoint.rawMonth] ?? {}).sort((a, b) => b[1] - a[1]);
+        const invByInst = Object.entries(data.investment_balance_by_month ?? {})
+          .map(([inst, byMonth]) => {
+            const mKey = Object.keys(byMonth).filter((m) => m <= selectedPoint.rawMonth).sort().pop();
+            return mKey ? { inst, value: byMonth[mKey], month: mKey } : null;
+          })
+          .filter((x): x is { inst: string; value: number; month: string } => x !== null);
+        const metricTarget = (key: string) =>
+          key === "Income" || key === "Expense" ? `/transactions?${txnQuery}` : balanceUrl;
+
+        return (
+          <div className="panel" style={{ marginTop: "1rem", borderColor: "var(--accent)" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "1rem", flexWrap: "wrap", marginBottom: "0.85rem" }}>
+              <div>
+                <strong>{selectedPoint.month}</strong>{" "}
+                <span className="empty">&middot; click any metric to open its report, or a category below to view transactions</span>
+              </div>
+              <div style={{ display: "flex", gap: "0.5rem" }}>
+                <button className="secondary" style={{ fontSize: "0.8rem" }} onClick={() => navigate(`/transactions?${txnQuery}`)}>
+                  All Transactions
+                </button>
+                <button className="secondary" style={{ fontSize: "0.8rem" }} onClick={() => navigate(balanceUrl)}>
+                  Balance Report
+                </button>
+                <button className="secondary" style={{ fontSize: "0.8rem" }} onClick={() => setSelectedPoint(null)}>
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <div className="cards" style={{ marginBottom: monthCats.length > 0 || invByInst.length > 0 ? "1rem" : 0 }}>
+              {CASH_FLOW_LINES.map(({ key, color }) => {
+                const val = selectedPoint[key as keyof CashFlowPoint];
+                if (typeof val !== "number") return null;
+                return (
+                  <div
+                    key={key}
+                    className="card"
+                    role="button"
+                    tabIndex={0}
+                    style={{ cursor: "pointer" }}
+                    onClick={() => navigate(metricTarget(key))}
+                    onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); navigate(metricTarget(key)); } }}
+                    title={key === "Income" || key === "Expense" ? `View ${selectedPoint.month} transactions` : `Open ${selectedPoint.month} balance report`}
+                  >
+                    <div className="label" style={{ color }}>{key}</div>
+                    <div className="value" style={{ fontSize: "1.2rem" }}>{money(val)}</div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {(monthCats.length > 0 || invByInst.length > 0) && (
+              <div className="grid-2">
+                {monthCats.length > 0 && (
+                  <div>
+                    <div className="empty" style={{ marginBottom: "0.4rem", fontSize: "0.82rem" }}>
+                      Expense by Category ({selectedPoint.month})
+                    </div>
+                    <table>
+                      <tbody>
+                        {monthCats.map(([cat, amt]) => (
+                          <tr
+                            key={cat}
+                            style={{ cursor: "pointer" }}
+                            onClick={() => navigate(`/transactions?${txnQuery}&category=${encodeURIComponent(cat)}`)}
+                            title={`View ${cat} transactions in ${selectedPoint.month}`}
+                          >
+                            <td>{cat}</td>
+                            <td style={{ textAlign: "right" }}>{money(amt)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {invByInst.length > 0 && (
+                  <div>
+                    <div className="empty" style={{ marginBottom: "0.4rem", fontSize: "0.82rem" }}>
+                      Investments Breakdown ({selectedPoint.month})
+                    </div>
+                    <table>
+                      <tbody>
+                        {invByInst.map((item) => (
+                          <tr key={item.inst}>
+                            <td>
+                              {item.inst}
+                              {item.month !== selectedPoint.rawMonth && (
+                                <span className="empty"> (as of {fmtMonth(item.month)})</span>
+                              )}
+                            </td>
+                            <td style={{ textAlign: "right" }}>{money(item.value)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <div className="grid-2">
         <div>
